@@ -28,7 +28,7 @@ export default function Half() {
   return (
     <div>
       <h1>半烫</h1>
-      <p className="lead">降档过程中的在途写。收口时按现档还是起档，由题面钉。</p>
+      <p className="lead">降档过程中的在途写。半截在途时切板会被整笔拒掉并回退，须先收口或回退。</p>
       {err && <div className="err">{err}</div>}
       <div className="row">
         <input value={payload} onChange={(e) => setPayload(e.target.value)} />

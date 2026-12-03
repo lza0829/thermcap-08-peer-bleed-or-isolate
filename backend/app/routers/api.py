@@ -1,4 +1,6 @@
 from __future__ import annotations
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from app.db import db
@@ -26,6 +28,7 @@ class RulesIn(BaseModel):
     cool_seconds: int | None = None
     write_cost: int | None = None
     frozen: str | None = None
+    cross_policy: Literal["隔离", "连坐"] | None = None
 
 
 class TierIn(BaseModel):
@@ -45,10 +48,21 @@ class InflightFinishIn(BaseModel):
     success: bool = True
 
 
+def _view_board(conn, board_id: int | None) -> tuple[int, bool]:
+    """返回 (板芯, 是否侧读)。侧读只许读，不许写任何东西。"""
+    active = th.active_board_id(conn)
+    if board_id is None:
+        return active, False
+    row = conn.execute("SELECT id FROM boards WHERE id=?", (board_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "板芯不存在")
+    return int(row["id"]), int(row["id"]) != active
+
+
 @router.get("/探温")
-def list_probes():
+def list_probes(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         rows = conn.execute(
             "SELECT * FROM probes WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
@@ -56,9 +70,9 @@ def list_probes():
 
 
 @router.get("/档位")
-def get_tier():
+def get_tier(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         return {"板芯": bid, "档位": th.get_tier(conn, bid)}
 
 
@@ -75,9 +89,9 @@ def set_tier_manual(body: TierIn):
 
 
 @router.get("/许写")
-def list_writes():
+def list_writes(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         rows = conn.execute(
             "SELECT * FROM write_log WHERE board_id=? ORDER BY id DESC LIMIT 30", (bid,)
         ).fetchall()
@@ -124,9 +138,9 @@ def do_write(body: WriteIn):
 
 
 @router.get("/负载")
-def list_load():
+def list_load(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         rows = conn.execute(
             "SELECT * FROM load_log WHERE board_id=? ORDER BY id DESC LIMIT 30", (bid,)
         ).fetchall()
@@ -177,9 +191,9 @@ def load_down(body: LoadIn):
 
 
 @router.get("/冷却")
-def get_cool():
+def get_cool(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         row = conn.execute("SELECT * FROM cool_state WHERE board_id=?", (bid,)).fetchone()
         return {"板芯": bid, "冷却": row_dict(row)}
 
@@ -203,9 +217,9 @@ def cool_tick(body: CoolTickIn):
 
 
 @router.get("/预算")
-def get_budget():
+def get_budget(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         left, cap = th.get_budget(conn, bid)
         return {"板芯": bid, "余量": left, "上限": cap}
 
@@ -226,7 +240,12 @@ def reset_budget():
 def list_boards():
     with db() as conn:
         rows = conn.execute("SELECT * FROM boards ORDER BY id").fetchall()
-        return {"板芯": [row_dict(r) for r in rows]}
+        tiers, temps = th.board_snapshot(conn)
+        return {
+            "板芯": [row_dict(r) for r in rows],
+            "双芯档名": tiers,
+            "双芯探温": temps,
+        }
 
 
 @router.post("/板芯/切换")
@@ -235,11 +254,19 @@ def switch_board(body: BoardIn):
         exists = conn.execute("SELECT id FROM boards WHERE id=?", (body.board_id,)).fetchone()
         if not exists:
             raise HTTPException(404, "板芯不存在")
+        cur = th.active_board_id(conn)
+        # 半截切板失败回退：当前板芯有在途半烫，整笔拒掉，活动板芯与在途都保持原样
+        inflight = conn.execute(
+            "SELECT id FROM inflight WHERE board_id=? AND state='在途' LIMIT 1", (cur,)
+        ).fetchone()
+        if inflight:
+            raise HTTPException(409, "半截在途，拒切板芯；请先收口或回退")
         conn.execute("UPDATE boards SET active='否'")
         conn.execute("UPDATE boards SET active='是' WHERE id=?", (body.board_id,))
         th.add_event(conn, body.board_id, "切板芯", "")
         th.refresh_verify(conn, body.board_id)
-        return {"当前": body.board_id}
+        tiers, temps = th.board_snapshot(conn)
+        return {"当前": body.board_id, "双芯档名": tiers, "双芯探温": temps}
 
 
 @router.get("/温规")
@@ -252,13 +279,13 @@ def get_rules():
 def set_rules(body: RulesIn):
     with db() as conn:
         cur = th.get_rules(conn)
-        if cur and cur["frozen"] == "是" and body.frozen != "否":
-            # allow unfreeze
-            if body.up_celsius is not None or body.down_celsius is not None or body.cool_seconds is not None or body.write_cost is not None:
-                raise HTTPException(400, "冻结中拒改阈值")
+        threshold_keys = ("up_celsius", "down_celsius", "cool_seconds", "write_cost")
+        changing_threshold = any(getattr(body, k) is not None for k in threshold_keys)
+        if cur and cur["frozen"] == "是" and changing_threshold and body.frozen != "否":
+            raise HTTPException(400, "冻结中拒改阈值")
         fields = []
         vals = []
-        for k in ("up_celsius", "down_celsius", "cool_seconds", "write_cost", "frozen"):
+        for k in threshold_keys + ("frozen", "cross_policy"):
             v = getattr(body, k)
             if v is not None:
                 fields.append(f"{k}=?")
@@ -273,9 +300,9 @@ def set_rules(body: RulesIn):
 
 
 @router.get("/烫迹")
-def list_events():
+def list_events(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         rows = conn.execute(
             "SELECT * FROM events WHERE board_id=? ORDER BY id DESC LIMIT 50", (bid,)
         ).fetchall()
@@ -283,9 +310,9 @@ def list_events():
 
 
 @router.get("/半烫")
-def list_inflight():
+def list_inflight(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         rows = conn.execute(
             "SELECT * FROM inflight WHERE board_id=? ORDER BY id DESC", (bid,)
         ).fetchall()
@@ -320,7 +347,8 @@ def inflight_finish(body: InflightFinishIn):
         bid = th.active_board_id(conn)
         row = conn.execute("SELECT * FROM inflight WHERE id=?", (body.id,)).fetchone()
         if not row or row["board_id"] != bid:
-            raise HTTPException(404, "半烫行不存在")
+            # 主芯过阈夹具不得冒充副芯入口：别芯的半烫行不许在当前芯收口
+            raise HTTPException(404, "半烫行不存在或不属当前板芯")
         if row["state"] != "在途":
             raise HTTPException(400, "非在途")
         tier_now = th.get_tier(conn, bid)
@@ -356,10 +384,11 @@ def inflight_finish(body: InflightFinishIn):
 
 
 @router.get("/烫核")
-def get_verify():
+def get_verify(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
-        th.refresh_verify(conn, bid)
+        bid, side = _view_board(conn, board_id)
+        if not side:
+            th.refresh_verify(conn, bid)
         rows = conn.execute(
             "SELECT * FROM verify_proj WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
@@ -373,9 +402,9 @@ def get_verify():
 
 
 @router.get("/急冷")
-def get_force_cool():
+def get_force_cool(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid, _side = _view_board(conn, board_id)
         row = conn.execute("SELECT * FROM cool_state WHERE board_id=?", (bid,)).fetchone()
         return {"板芯": bid, "急冷": row_dict(row)}
 
@@ -401,4 +430,19 @@ def force_cool():
             "冷却": row_dict(
                 conn.execute("SELECT * FROM cool_state WHERE board_id=?", (bid,)).fetchone()
             ),
+        }
+
+
+@router.get("/对拍")
+def duipai():
+    """跨芯册：副芯过阈册与主过册分袋，四格同窗、双芯档名同屏。"""
+    with db() as conn:
+        fu, zhu = th.cross_book(conn)
+        tiers, temps = th.board_snapshot(conn)
+        return {
+            "策略": th.get_cross_policy(conn),
+            "档名": tiers,
+            "双芯探温": temps,
+            "副芯册": fu,
+            "主过册": zhu,
         }

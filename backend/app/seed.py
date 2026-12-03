@@ -1,5 +1,5 @@
 from __future__ import annotations
-from app.db import db, init_schema
+from app.db import db, init_schema, migrate
 from app.services.common import now
 from app.services.thermal import refresh_verify
 
@@ -7,6 +7,7 @@ from app.services.thermal import refresh_verify
 def seed_if_empty() -> None:
     with db() as conn:
         init_schema(conn)
+        migrate(conn)
         n = conn.execute("SELECT COUNT(*) AS c FROM boards").fetchone()["c"]
         if n:
             return
@@ -36,8 +37,8 @@ def seed_if_empty() -> None:
             "INSERT INTO cool_state(board_id, remain_sec, forced, fan) VALUES (2, 0, '否', '怠速')"
         )
         conn.execute(
-            "INSERT INTO rules(id, up_celsius, down_celsius, cool_seconds, write_cost, frozen) "
-            "VALUES (1, 70.0, 45.0, 20, 5, '否')"
+            "INSERT INTO rules(id, up_celsius, down_celsius, cool_seconds, write_cost, "
+            "frozen, cross_policy) VALUES (1, 70.0, 45.0, 20, 5, '否', '隔离')"
         )
         conn.execute(
             "INSERT INTO events(board_id, kind, detail, at) VALUES (1, '种子', '主芯降频待命', ?)",

@@ -80,3 +80,6 @@ th { color: var(--muted); font-weight: 500; }
 .ok { color: var(--ok); }
 .bad { color: var(--bad); }
 .err { color: var(--bad); margin-top: 8px; font-size: 12px; }
+.scope-card .row button { white-space: nowrap; }
+tr.lianzuo td { color: var(--heat2); }
+tr.lianzuo td:first-child::before { content: "连坐 · "; color: var(--heat); }

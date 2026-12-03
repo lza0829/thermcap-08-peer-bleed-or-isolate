@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
+import { useBoardScope, BoardScope } from "../boardScope";
 
 export default function Probe() {
   const [data, setData] = useState(null);
   const [err, setErr] = useState("");
-  const load = () => api("/探温").then(setData).catch((e) => setErr(String(e.message || e)));
-  useEffect(() => { load(); }, []);
+  const scopeState = useBoardScope();
+  const load = () =>
+    api(`/探温${scopeState.qs}`).then(setData).catch((e) => setErr(String(e.message || e)));
+  useEffect(() => { load(); }, [scopeState.qs]);
   const max = data?.最高 ?? 0;
   const pct = Math.max(0, Math.min(100, ((max - 20) / 80) * 100));
   return (
@@ -13,7 +16,8 @@ export default function Probe() {
       <h1>探温</h1>
       <p className="lead">看各探头当前温度。过阈要不要改档，是后面档位页的事。</p>
       {err && <div className="err">{err}</div>}
-      <div className="grid">
+      <BoardScope scopeState={scopeState} />
+      <div className="grid" style={{ marginTop: 12 }}>
         <div className="card">
           <h2>最高℃</h2>
           <div className="metric">{max?.toFixed?.(1) ?? "-"}</div>

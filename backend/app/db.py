@@ -4,11 +4,25 @@ from contextlib import contextmanager
 from app.config import DB_PATH
 
 
+# :memory: 下每个连接各自独立为空，必须复用同一条连接；文件库不受影响
+_conn: sqlite3.Connection | None = None
+
+
 def connect() -> sqlite3.Connection:
+    global _conn
+    if str(DB_PATH) == ":memory:":
+        if _conn is None:
+            _conn = _new_connection()
+        return _conn
+    return _new_connection()
+
+
+def _new_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode=WAL")
+    if str(DB_PATH) != ":memory:":
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
@@ -22,7 +36,8 @@ def db():
     except Exception:
         conn.rollback()
         raise
-    finally:
+    # 内存库的共享连接不能关，关了数据就没了
+    if str(DB_PATH) != ":memory:":
         conn.close()
 
 
@@ -64,7 +79,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
           down_celsius REAL NOT NULL,
           cool_seconds INTEGER NOT NULL,
           write_cost INTEGER NOT NULL,
-          frozen TEXT NOT NULL DEFAULT '否'
+          frozen TEXT NOT NULL DEFAULT '否',
+          cross_policy TEXT NOT NULL DEFAULT '隔离'
+            CHECK (cross_policy IN ('隔离', '连坐'))
         );
         CREATE TABLE IF NOT EXISTS write_log (
           id INTEGER PRIMARY KEY,
@@ -111,5 +128,30 @@ def init_schema(conn: sqlite3.Connection) -> None:
           value TEXT NOT NULL,
           PRIMARY KEY(board_id, key)
         );
+        CREATE TABLE IF NOT EXISTS cross_event_book (
+          id INTEGER PRIMARY KEY,
+          seq INTEGER NOT NULL,
+          scope TEXT NOT NULL CHECK (scope IN ('副芯过阈', '主芯过阈')),
+          policy TEXT NOT NULL CHECK (policy IN ('隔离', '连坐')),
+          trigger_board INTEGER NOT NULL,
+          primary_before TEXT NOT NULL,
+          primary_after TEXT NOT NULL,
+          secondary_after TEXT NOT NULL,
+          evidence TEXT NOT NULL,
+          secondary_max_c REAL NOT NULL,
+          xin_payload_len INTEGER,
+          at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cross_scope ON cross_event_book(scope);
         '''
     )
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """老库补列/补表；幂等。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(rules)").fetchall()}
+    if "cross_policy" not in cols:
+        conn.execute(
+            "ALTER TABLE rules ADD COLUMN cross_policy TEXT NOT NULL "
+            "DEFAULT '隔离' CHECK (cross_policy IN ('隔离', '连坐'))"
+        )
